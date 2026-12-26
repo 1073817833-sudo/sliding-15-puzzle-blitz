@@ -1,28 +1,46 @@
-"""Exact 15-puzzle solver: lazy A* over additive pattern databases.
+"""Proven-optimal 15-puzzle lengths via additive pattern databases.
 
-Method
-------
-Four disjoint additive pattern-database partitions guide the search.
-Each partition splits the fifteen tiles into four groups; a group's
-table, precomputed by 0-1 BFS over the abstract space of its tiles
-plus the blank, gives the fewest moves of that group's own tiles
-needed to bring them home.  Summing the four groups of a partition
-never overestimates the true distance, because every slide moves
-exactly one tile and each group counts only its own tiles' slides.
+Idea
+----
+Split the fifteen tiles into four disjoint groups.  For one group,
+a precomputed table records, for every placement of that group's
+tiles together with the blank, the smallest possible number of
+slides of the group's own tiles that puts them all on their home
+cells (other tiles are ignored, so they may be anywhere).  Adding
+the four group values of a split can never overshoot the true
+distance: each slide moves exactly one tile, hence is charged to
+exactly one group, and a solution must spend at least the table
+value inside every group.  Such a sum is therefore a safe lower
+bound for A* search, and the first goal A* settles is optimal.
 
-The primary partition (2x2 blocks) is maintained incrementally for
-every generated node.  The other three partitions (rows, columns,
-shifted blocks) are evaluated lazily, only when a node reaches the
-front of the A* heap: if their bound raises the node's f-value, the
-node is reinserted with the higher f instead of being expanded.
-The goal is accepted only after this lazy evaluation, so the first
-goal removed from the heap has the proven minimum move count.
+This solver keeps four different splits of the tiles:
 
-Tables are stored in tables.txt as base64 text of one LZMA stream
-holding sixteen tables (four partitions x four groups), each table
-indexed by the base-16 packing of its tiles' positions and the
-blank position.  Base64 is used over base85 because its decoder is
-far faster, which matters more than the extra bytes at this size.
+* 2x2 blocks   {1,2,5,6} {3,4,7,8} {9,10,13,14} {11,12,15}
+* rows         {1,2,3,4} {5,6,7,8} {9,10,11,12} {13,14,15}
+* columns      {1,5,9,13} {2,6,10,14} {3,7,11,15} {4,8,12}
+* shifted      {2,3,6,7} {10,11,14,15} {1,5,9} {4,8,12,13}
+
+The block split is updated incrementally for every child node,
+because its four table indices move in a simple way when a tile
+slides.  The other three splits are only consulted lazily, when a
+node reaches the front of the heap: if one of them promises a
+larger bound than the node was queued with, the node goes back
+into the heap at the raised priority instead of being expanded.
+A node is recognised as the goal only through that lazy check
+(all three lazy bounds zero means every tile is home), so the
+returned depth is always backed by the completed exact search.
+
+Storage
+-------
+``tables.txt`` is base64 text wrapping one LZMA stream.  Inside
+are the sixteen group tables in split order (blocks, rows,
+columns, shifted); a four-tile group has 16**5 byte entries and a
+three-tile group 16**4.  An entry is addressed by packing the
+group's tile positions as nibbles, in the order listed above,
+with the blank position as the most significant nibble.  Base64
+is chosen over denser alphabets because its decoder is much
+faster, and unpacking happens once per run however many boards
+the input file holds.
 """
 
 import base64
@@ -32,191 +50,250 @@ import lzma
 import os
 import sys
 
-# Table layout inside the decompressed stream: partitions in the
-# order blocks, rows, columns, shifted blocks; each partition has
-# three 4-tile groups (16**5 entries) and one 3-tile group (16**4),
-# except shifted blocks whose 3-tile group is third.
-_TABLE_SIZES = [1048576, 1048576, 1048576, 65536] * 3 + [
-    1048576, 1048576, 65536, 1048576
-]
+_BIG_TABLE = 1 << 20        # 16**5 entries, four-tile group
+_SMALL_TABLE = 1 << 16      # 16**4 entries, three-tile group
+
+# Table lengths in file order.  Only the shifted split has its
+# three-tile group in third place; the others put it last.
+_TABLE_LENGTHS = (
+    (_BIG_TABLE, _BIG_TABLE, _BIG_TABLE, _SMALL_TABLE) * 3
+    + (_BIG_TABLE, _BIG_TABLE, _SMALL_TABLE, _BIG_TABLE)
+)
+
+_BLOCK_GROUPS = ((1, 2, 5, 6), (3, 4, 7, 8), (9, 10, 13, 14),
+                 (11, 12, 15))
 
 
-def _load_tables():
-    here = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(here, "tables.txt"), "rb") as fh:
-        raw = lzma.decompress(base64.b64decode(fh.read().strip()))
+def _read_tables():
+    """Decode tables.txt next to this file into sixteen bytes."""
+    folder = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(folder, "tables.txt"), "rb") as handle:
+        blob = lzma.decompress(base64.b64decode(handle.read()))
     tables = []
-    offset = 0
-    for size in _TABLE_SIZES:
-        tables.append(raw[offset:offset + size])
-        offset += size
+    cursor = 0
+    for length in _TABLE_LENGTHS:
+        tables.append(blob[cursor:cursor + length])
+        cursor += length
     return tables
 
 
-_TABLES = _load_tables()
-# Primary partition: 2x2 blocks {1,2,5,6} {3,4,7,8} {9,10,13,14} {11,12,15}
-_T0, _T1, _T2, _T3 = _TABLES[0:4]
-# Lazy partitions: rows, columns, shifted blocks.
-_R0, _R1, _R2, _R3 = _TABLES[4:8]
-_C0, _C1, _C2, _C3 = _TABLES[8:12]
-_F0, _F1, _F2, _F3 = _TABLES[12:16]
+_TABLES = _read_tables()
+_BLOCK = _TABLES[0:4]
+_ROWS = _TABLES[4:8]
+_COLUMNS = _TABLES[8:12]
+_SHIFTED = _TABLES[12:16]
 
-# Tile -> (primary group, nibble shift inside that group's index).
-_TILE_GROUP = [0] * 16
-_TILE_SHIFT = [0] * 16
-for _gi, _tiles in enumerate(
-        [[1, 2, 5, 6], [3, 4, 7, 8], [9, 10, 13, 14], [11, 12, 15]]):
-    for _j, _t in enumerate(_tiles):
-        _TILE_GROUP[_t] = _gi
-        _TILE_SHIFT[_t] = 4 * _j
+# For the incrementally maintained block split: which group each
+# tile belongs to, and at which nibble of that group's table
+# index the tile's position sits.
+_GROUP_OF = [0] * 16
+_NIBBLE_OF = [0] * 16
+for _group_no, _group_tiles in enumerate(_BLOCK_GROUPS):
+    for _slot, _tile in enumerate(_group_tiles):
+        _GROUP_OF[_tile] = _group_no
+        _NIBBLE_OF[_tile] = 4 * _slot
 
-# Blank neighbours: (neighbour cell, index delta for 4-tile groups,
-# index delta for the 3-tile group, bit shift of the neighbour cell).
-_NEIGHBOURS = []
-for _i in range(16):
-    _r, _c = _i // 4, _i % 4
-    _ns = []
-    for _dr, _dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        _nr, _nc = _r + _dr, _c + _dc
-        if 0 <= _nr < 4 and 0 <= _nc < 4:
-            _nb = _nr * 4 + _nc
-            _d = _nb - _i
-            _ns.append((_nb, _d << 16, _d << 12, 4 * _nb))
-    _NEIGHBOURS.append(tuple(_ns))
+# Legal blank moves per cell.  Each entry carries the neighbour
+# cell, how the blank nibble of a four-tile / three-tile table
+# index changes when the blank steps there, and the bit shift of
+# the neighbour cell inside a packed board.
+_BLANK_MOVES = []
+for _cell in range(16):
+    _row, _col = divmod(_cell, 4)
+    _moves = []
+    for _d_row, _d_col in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        _n_row, _n_col = _row + _d_row, _col + _d_col
+        if 0 <= _n_row < 4 and 0 <= _n_col < 4:
+            _neighbour = 4 * _n_row + _n_col
+            _step = _neighbour - _cell
+            _moves.append((_neighbour, _step << 16, _step << 12,
+                           4 * _neighbour))
+    _BLANK_MOVES.append(tuple(_moves))
+_BLANK_MOVES = tuple(_BLANK_MOVES)
 
 
-def _lazy_bound(posint, blank):
-    """Max of the rows, columns and shifted-blocks partition bounds.
+def _lazy_bound(packed_positions, blank,
+                row_a=_ROWS[0], row_b=_ROWS[1],
+                row_c=_ROWS[2], row_d=_ROWS[3],
+                col_a=_COLUMNS[0], col_b=_COLUMNS[1],
+                col_c=_COLUMNS[2], col_d=_COLUMNS[3],
+                shift_a=_SHIFTED[0], shift_b=_SHIFTED[1],
+                shift_c=_SHIFTED[2], shift_d=_SHIFTED[3]):
+    """Largest bound promised by the rows/columns/shifted splits.
 
-    posint packs the position of tile t in nibble t.
+    ``packed_positions`` holds the cell of tile t in nibble t.
+    Table objects arrive as default arguments purely so the hot
+    loop reads them as fast locals.
     """
-    p1 = (posint >> 4) & 15
-    p2 = (posint >> 8) & 15
-    p3 = (posint >> 12) & 15
-    p4 = (posint >> 16) & 15
-    p5 = (posint >> 20) & 15
-    p6 = (posint >> 24) & 15
-    p7 = (posint >> 28) & 15
-    p8 = (posint >> 32) & 15
-    p9 = (posint >> 36) & 15
-    p10 = (posint >> 40) & 15
-    p11 = (posint >> 44) & 15
-    p12 = (posint >> 48) & 15
-    p13 = (posint >> 52) & 15
-    p14 = (posint >> 56) & 15
-    p15 = (posint >> 60) & 15
-    b16 = blank << 16
-    b12 = blank << 12
-    rows = (_R0[b16 | p1 | p2 << 4 | p3 << 8 | p4 << 12]
-            + _R1[b16 | p5 | p6 << 4 | p7 << 8 | p8 << 12]
-            + _R2[b16 | p9 | p10 << 4 | p11 << 8 | p12 << 12]
-            + _R3[b12 | p13 | p14 << 4 | p15 << 8])
-    cols = (_C0[b16 | p1 | p5 << 4 | p9 << 8 | p13 << 12]
-            + _C1[b16 | p2 | p6 << 4 | p10 << 8 | p14 << 12]
-            + _C2[b16 | p3 | p7 << 4 | p11 << 8 | p15 << 12]
-            + _C3[b12 | p4 | p8 << 4 | p12 << 8])
-    shifted = (_F0[b16 | p2 | p3 << 4 | p6 << 8 | p7 << 12]
-               + _F1[b16 | p10 | p11 << 4 | p14 << 8 | p15 << 12]
-               + _F2[b12 | p1 | p5 << 4 | p9 << 8]
-               + _F3[b16 | p4 | p8 << 4 | p12 << 8 | p13 << 12])
-    bound = rows if rows > cols else cols
-    return bound if bound > shifted else shifted
+    at1 = (packed_positions >> 4) & 15
+    at2 = (packed_positions >> 8) & 15
+    at3 = (packed_positions >> 12) & 15
+    at4 = (packed_positions >> 16) & 15
+    at5 = (packed_positions >> 20) & 15
+    at6 = (packed_positions >> 24) & 15
+    at7 = (packed_positions >> 28) & 15
+    at8 = (packed_positions >> 32) & 15
+    at9 = (packed_positions >> 36) & 15
+    at10 = (packed_positions >> 40) & 15
+    at11 = (packed_positions >> 44) & 15
+    at12 = (packed_positions >> 48) & 15
+    at13 = (packed_positions >> 52) & 15
+    at14 = (packed_positions >> 56) & 15
+    at15 = (packed_positions >> 60) & 15
+    blank_big = blank << 16
+    blank_small = blank << 12
+    by_rows = (row_a[blank_big | at1 | at2 << 4 | at3 << 8 | at4 << 12]
+               + row_b[blank_big | at5 | at6 << 4 | at7 << 8 | at8 << 12]
+               + row_c[blank_big | at9 | at10 << 4 | at11 << 8
+                       | at12 << 12]
+               + row_d[blank_small | at13 | at14 << 4 | at15 << 8])
+    by_columns = (col_a[blank_big | at1 | at5 << 4 | at9 << 8
+                        | at13 << 12]
+                  + col_b[blank_big | at2 | at6 << 4 | at10 << 8
+                          | at14 << 12]
+                  + col_c[blank_big | at3 | at7 << 4 | at11 << 8
+                          | at15 << 12]
+                  + col_d[blank_small | at4 | at8 << 4 | at12 << 8])
+    by_shifted = (shift_a[blank_big | at2 | at3 << 4 | at6 << 8
+                          | at7 << 12]
+                  + shift_b[blank_big | at10 | at11 << 4 | at14 << 8
+                            | at15 << 12]
+                  + shift_c[blank_small | at1 | at5 << 4 | at9 << 8]
+                  + shift_d[blank_big | at4 | at8 << 4 | at12 << 8
+                            | at13 << 12])
+    best = by_rows if by_rows >= by_columns else by_columns
+    return best if best >= by_shifted else by_shifted
 
 
-def solve(board):
-    """Fewest single-tile slides that solve one board (list of 16)."""
-    pos = [0] * 16
-    for i, t in enumerate(board):
-        pos[t] = i
-    blank = pos[0]
-    i0 = blank << 16 | pos[1] | pos[2] << 4 | pos[5] << 8 | pos[6] << 12
-    i1 = blank << 16 | pos[3] | pos[4] << 4 | pos[7] << 8 | pos[8] << 12
-    i2 = blank << 16 | pos[9] | pos[10] << 4 | pos[13] << 8 | pos[14] << 12
-    i3 = blank << 12 | pos[11] | pos[12] << 4 | pos[15] << 8
-    h0 = _T0[i0] + _T1[i1] + _T2[i2] + _T3[i3]
-    if h0 == 0:
+def optimal_length(board):
+    """Fewest single-tile slides solving one board of 16 ints."""
+    where = [0] * 16
+    for cell, tile in enumerate(board):
+        where[tile] = cell
+    blank = where[0]
+
+    # Starting indices into the four block tables.
+    index_a = blank << 16 | where[1] | where[2] << 4 \
+        | where[5] << 8 | where[6] << 12
+    index_b = blank << 16 | where[3] | where[4] << 4 \
+        | where[7] << 8 | where[8] << 12
+    index_c = blank << 16 | where[9] | where[10] << 4 \
+        | where[13] << 8 | where[14] << 12
+    index_d = blank << 12 | where[11] | where[12] << 4 | where[15] << 8
+
+    table_a, table_b, table_c, table_d = _BLOCK
+    start_bound = (table_a[index_a] + table_b[index_b]
+                   + table_c[index_c] + table_d[index_d])
+    if start_bound == 0:
         return 0
-    state0 = 0
-    posint0 = 0
-    for i, t in enumerate(board):
-        state0 |= t << (4 * i)
-    for t in range(16):
-        posint0 |= pos[t] << (4 * t)
-    # Heap entries: (f, -g, state, blank, group indices, primary h,
-    # packed positions, lazy bound already evaluated).
-    heap = [(h0, 0, state0, blank, (i0, i1, i2, i3), h0, posint0, 0)]
-    seen = {state0: 0}
+
+    board_bits = 0
+    for cell, tile in enumerate(board):
+        board_bits |= tile << (4 * cell)
+    position_bits = 0
+    for tile in range(16):
+        position_bits |= where[tile] << (4 * tile)
+
+    # Heap entries: (priority, -depth, packed board, blank cell,
+    # four block-table indices, packed positions, lazy-checked).
+    # Negated depth makes equal priorities expand deeper nodes
+    # first, which reaches a goal sooner without affecting the
+    # optimality argument.
+    heap = [(start_bound, 0, board_bits, blank,
+             index_a, index_b, index_c, index_d, position_bits, False)]
+    best_depth_seen = {board_bits: 0}
     push = heapq.heappush
     pop = heapq.heappop
+    moves_table = _BLANK_MOVES
+    group_of = _GROUP_OF
+    nibble_of = _NIBBLE_OF
+    lazy_bound = _lazy_bound
+
     while heap:
-        f, neg_g, state, blank, idx, h1, posint, evaluated = pop(heap)
-        g = -neg_g
-        if seen.get(state, 999) < g:
-            continue
-        if not evaluated:
-            bound = _lazy_bound(posint, blank)
-            if bound == 0:
-                return g
-            if g + bound > f:
-                push(heap, (g + bound, neg_g, state, blank, idx, h1,
-                            posint, 1))
+        (priority, neg_depth, bits, blank, ia, ib, ic, id_,
+         pos_bits, checked) = pop(heap)
+        depth = -neg_depth
+        if best_depth_seen.get(bits, 999) < depth:
+            continue        # a shorter route to this board won
+        if not checked:
+            promised = lazy_bound(pos_bits, blank)
+            if promised == 0:
+                return depth
+            if depth + promised > priority:
+                push(heap, (depth + promised, neg_depth, bits, blank,
+                            ia, ib, ic, id_, pos_bits, True))
                 continue
-        i0, i1, i2, i3 = idx
-        base = h1 - _T0[i0] - _T1[i1] - _T2[i2] - _T3[i3]
-        ng = g + 1
-        shift_blank = 4 * blank
-        for nb, d16, d12, shift_nb in _NEIGHBOURS[blank]:
-            tile = (state >> shift_nb) & 15
-            gi = _TILE_GROUP[tile]
-            j0 = i0 + d16
-            j1 = i1 + d16
-            j2 = i2 + d16
-            j3 = i3 + d12
-            tile_delta = (blank - nb) << _TILE_SHIFT[tile]
-            if gi == 0:
-                j0 += tile_delta
-            elif gi == 1:
-                j1 += tile_delta
-            elif gi == 2:
-                j2 += tile_delta
+
+        child_depth = depth + 1
+        blank_shift = 4 * blank
+        for neighbour, step_big, step_small, neighbour_shift \
+                in moves_table[blank]:
+            tile = (bits >> neighbour_shift) & 15
+            child_bits = bits + (tile << blank_shift) \
+                - (tile << neighbour_shift)
+            if best_depth_seen.get(child_bits, 999) <= child_depth:
+                continue
+            ja = ia + step_big
+            jb = ib + step_big
+            jc = ic + step_big
+            jd = id_ + step_small
+            tile_step = (blank - neighbour) << nibble_of[tile]
+            group = group_of[tile]
+            if group == 0:
+                ja += tile_step
+            elif group == 1:
+                jb += tile_step
+            elif group == 2:
+                jc += tile_step
             else:
-                j3 += tile_delta
-            nh1 = base + _T0[j0] + _T1[j1] + _T2[j2] + _T3[j3]
-            nstate = state + (tile << shift_blank) - (tile << shift_nb)
-            if seen.get(nstate, 999) <= ng:
-                continue
-            seen[nstate] = ng
-            push(heap, (ng + nh1, -ng, nstate, nb, (j0, j1, j2, j3),
-                        nh1,
-                        posint + ((blank - nb) << (4 * tile))
-                        + (nb - blank),
-                        0))
-    raise ValueError("unsolvable board")
+                jd += tile_step
+            child_bound = (table_a[ja] + table_b[jb]
+                           + table_c[jc] + table_d[jd])
+            best_depth_seen[child_bits] = child_depth
+            child_positions = pos_bits \
+                + ((blank - neighbour) << (4 * tile)) \
+                + (neighbour - blank)
+            push(heap, (child_depth + child_bound, -child_depth,
+                        child_bits, neighbour, ja, jb, jc, jd,
+                        child_positions, False))
+    raise ValueError("board cannot be solved")
+
+
+def _answers_for(numbers):
+    return [str(optimal_length(numbers[start:start + 16]))
+            for start in range(0, len(numbers), 16)]
 
 
 def main():
-    # The search allocates many short-lived tuples; cyclic GC only
-    # adds pauses here, and the process exits after one file.
+    # The search churns through short-lived tuples and dict
+    # entries; cyclic collection only adds pauses, and the
+    # process exits as soon as the one input file is answered.
+    # Freezing first keeps the already-loaded tables out of any
+    # collection bookkeeping.
     gc.disable()
-    if os.path.isdir("/input"):
-        names = sorted(os.listdir("/input"))
-        name = names[0]
-        with open(os.path.join("/input", name), "r",
-                  encoding="utf-8") as fh:
-            numbers = [int(x) for x in fh.read().split()]
-        answers = [str(solve(numbers[i:i + 16]))
-                   for i in range(0, len(numbers), 16)]
-        os.makedirs("/output", exist_ok=True)
+    gc.freeze()
+
+    # The grader mounts one case at /input and /output and names
+    # those directories in the environment; a local run of the
+    # kit's process driver points the same variables at plain
+    # folders instead.  Honour the variables, fall back to the
+    # mounted paths, and only then to standard input so the
+    # brief's sample can be tried by hand.
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    if os.path.isdir(input_dir):
+        name = sorted(os.listdir(input_dir))[0]
+        with open(os.path.join(input_dir, name), "rb") as handle:
+            numbers = [int(word) for word in handle.read().split()]
+        os.makedirs(output_dir, exist_ok=True)
         out_name = name[:-3] + ".out" if name.endswith(".in") \
             else name + ".out"
-        with open(os.path.join("/output", out_name), "w",
-                  encoding="utf-8") as fh:
-            fh.write("\n".join(answers) + "\n")
+        with open(os.path.join(output_dir, out_name), "w",
+                  encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(_answers_for(numbers)) + "\n")
     else:
-        numbers = [int(x) for x in sys.stdin.read().split()]
-        answers = [str(solve(numbers[i:i + 16]))
-                   for i in range(0, len(numbers), 16)]
-        sys.stdout.write("\n".join(answers) + "\n")
+        numbers = [int(word) for word in sys.stdin.buffer.read().split()]
+        sys.stdout.write("\n".join(_answers_for(numbers)) + "\n")
 
 
 if __name__ == "__main__":
