@@ -18,13 +18,15 @@ node is reinserted with the higher f instead of being expanded.
 The goal is accepted only after this lazy evaluation, so the first
 goal removed from the heap has the proven minimum move count.
 
-Tables are stored in tables.txt as base85 text of one LZMA stream
+Tables are stored in tables.txt as base64 text of one LZMA stream
 holding sixteen tables (four partitions x four groups), each table
 indexed by the base-16 packing of its tiles' positions and the
-blank position.
+blank position.  Base64 is used over base85 because its decoder is
+far faster, which matters more than the extra bytes at this size.
 """
 
 import base64
+import gc
 import heapq
 import lzma
 import os
@@ -42,7 +44,7 @@ _TABLE_SIZES = [1048576, 1048576, 1048576, 65536] * 3 + [
 def _load_tables():
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "tables.txt"), "rb") as fh:
-        raw = lzma.decompress(base64.b85decode(fh.read().strip()))
+        raw = lzma.decompress(base64.b64decode(fh.read().strip()))
     tables = []
     offset = 0
     for size in _TABLE_SIZES:
@@ -193,6 +195,9 @@ def solve(board):
 
 
 def main():
+    # The search allocates many short-lived tuples; cyclic GC only
+    # adds pauses here, and the process exits after one file.
+    gc.disable()
     if os.path.isdir("/input"):
         names = sorted(os.listdir("/input"))
         name = names[0]

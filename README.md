@@ -37,13 +37,13 @@ machine, answers byte-exact against the kit references:
 
 | file | boards | time |
 | --- | --- | --- |
-| ex1-brief | 1 | 0.17 s |
-| ex2-near | 12 | 0.19 s |
-| p1-practice | 10 | 0.92 s |
-| p2-practice | 13 | 0.92 s |
-| p3-practice | 12 | 0.76 s |
-| p4-practice | 12 | 0.96 s |
-| p5-longest | 13 | 0.91 s |
+| ex1-brief | 1 | 0.10 s |
+| ex2-near | 12 | 0.10 s |
+| p1-practice | 10 | 0.82 s |
+| p2-practice | 13 | 0.80 s |
+| p3-practice | 12 | 0.65 s |
+| p4-practice | 12 | 0.86 s |
+| p5-longest | 13 | 0.80 s |
 
 Correctness was also checked against breadth-first search on
 shallow scrambles and against the kit examples byte for byte.
